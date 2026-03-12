@@ -21,6 +21,7 @@ from urllib.parse import quote, urlparse
 
 APP_TITLE = "WebDAV 全量备份工具"
 CONFIG_PATH = Path(__file__).with_name("backup_tasks.json")
+LAST_WEBDAV_PATH = Path(__file__).with_name("last_webdav.json")
 RUNTIME_DIR = Path(__file__).with_name("runtime_cache")
 LOG_POLL_INTERVAL_MS = 200
 
@@ -54,6 +55,23 @@ class BackupTask:
         )
 
 
+@dataclass
+class WebDAVDefaults:
+    webdav_url: str = ""
+    username: str = ""
+    password: str = ""
+    remote_dir: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "WebDAVDefaults":
+        return cls(
+            webdav_url=str(data.get("webdav_url") or "").strip(),
+            username=str(data.get("username") or "").strip(),
+            password=str(data.get("password") or ""),
+            remote_dir=str(data.get("remote_dir") or "").strip(),
+        )
+
+
 def load_tasks() -> list[BackupTask]:
     if not CONFIG_PATH.exists():
         return []
@@ -77,6 +95,30 @@ def save_tasks(tasks: list[BackupTask]) -> None:
         encoding="utf-8",
     )
     tmp_path.replace(CONFIG_PATH)
+
+
+def load_webdav_defaults() -> WebDAVDefaults:
+    if not LAST_WEBDAV_PATH.exists():
+        return WebDAVDefaults()
+
+    try:
+        content = json.loads(LAST_WEBDAV_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"WebDAV 记忆配置读取失败：{exc}") from exc
+
+    if not isinstance(content, dict):
+        raise ValueError("WebDAV 记忆配置格式错误，根节点必须是对象。")
+
+    return WebDAVDefaults.from_dict(content)
+
+
+def save_webdav_defaults(defaults: WebDAVDefaults) -> None:
+    tmp_path = LAST_WEBDAV_PATH.with_suffix(".tmp")
+    tmp_path.write_text(
+        json.dumps(asdict(defaults), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp_path.replace(LAST_WEBDAV_PATH)
 
 
 def sanitize_file_name(name: str) -> str:
@@ -309,6 +351,7 @@ class BackupApp:
         self.active_tasks: set[str] = set()
         self.event_queue: queue.Queue[tuple[str, tuple[str, ...]]] = queue.Queue()
         self.editing_task_id: str | None = None
+        self.webdav_defaults = WebDAVDefaults()
 
         self.name_var = StringVar()
         self.source_path_var = StringVar()
@@ -446,8 +489,16 @@ class BackupApp:
             messagebox.showerror("配置错误", str(exc))
             self.tasks = []
 
+        try:
+            self.webdav_defaults = load_webdav_defaults()
+        except ValueError as exc:
+            messagebox.showerror("配置错误", str(exc))
+            self.webdav_defaults = WebDAVDefaults()
+
         for task in self.tasks:
             self.status_map[task.task_id] = "待命"
+
+        self._apply_webdav_defaults()
 
     def _refresh_task_tree(self) -> None:
         selected = self.task_tree.selection()
@@ -509,13 +560,16 @@ class BackupApp:
         self.editing_task_id = None
         self.name_var.set("")
         self.source_path_var.set("")
-        self.webdav_url_var.set("")
-        self.username_var.set("")
-        self.password_var.set("")
-        self.remote_dir_var.set("")
+        self._apply_webdav_defaults()
         self.enabled_var.set(True)
         self.task_tree.selection_remove(self.task_tree.selection())
         self.footer_var.set("已切换到新建任务")
+
+    def _apply_webdav_defaults(self) -> None:
+        self.webdav_url_var.set(self.webdav_defaults.webdav_url)
+        self.username_var.set(self.webdav_defaults.username)
+        self.password_var.set(self.webdav_defaults.password)
+        self.remote_dir_var.set(self.webdav_defaults.remote_dir)
 
     def _read_form_task(self) -> BackupTask:
         task = BackupTask(
@@ -551,6 +605,19 @@ class BackupApp:
             save_tasks(self.tasks)
         except OSError as exc:
             messagebox.showerror("保存失败", f"写入配置文件失败：{exc}")
+            return
+
+        self.webdav_defaults = WebDAVDefaults(
+            webdav_url=task.webdav_url,
+            username=task.username,
+            password=task.password,
+            remote_dir=task.remote_dir,
+        )
+
+        try:
+            save_webdav_defaults(self.webdav_defaults)
+        except OSError as exc:
+            messagebox.showerror("保存失败", f"写入 WebDAV 记忆配置失败：{exc}")
             return
 
         self.editing_task_id = task.task_id
