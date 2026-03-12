@@ -352,8 +352,8 @@ class BackupApp:
 
         left_panel = ttk.Frame(content, padding=(0, 0, 12, 0))
         right_panel = ttk.Frame(content)
-        content.add(left_panel, weight=4)
-        content.add(right_panel, weight=3)
+        content.add(left_panel, weight=5)
+        content.add(right_panel, weight=4)
 
         self.task_tree = ttk.Treeview(
             left_panel,
