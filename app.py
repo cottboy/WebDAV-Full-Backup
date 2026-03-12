@@ -381,7 +381,10 @@ class BackupApp:
         ttk.Button(list_actions, text="立即备份", command=self._run_selected_backup).pack(side="right")
         ttk.Button(list_actions, text="备份全部", command=self._run_all_backups).pack(side="right", padx=(0, 8))
 
-        form_card = ttk.LabelFrame(right_panel, text="任务配置", padding=12)
+        form_title = ttk.Label(right_panel, text="任务配置")
+        form_title.pack(anchor="w", pady=(0, 8))
+
+        form_card = ttk.Frame(right_panel, padding=12)
         form_card.pack(fill="x")
 
         self._create_form_row(form_card, "任务名称", self.name_var, 0)
@@ -389,13 +392,7 @@ class BackupApp:
         self._create_form_row(form_card, "WebDAV 地址", self.webdav_url_var, 2)
         self._create_form_row(form_card, "用户名", self.username_var, 3)
         self._create_form_row(form_card, "密码", self.password_var, 4, show="*")
-        self._create_form_row(
-            form_card,
-            "远端目录",
-            self.remote_dir_var,
-            5,
-            hint="示例：server-backups/project-a",
-        )
+        self._create_form_row(form_card, "远端目录", self.remote_dir_var, 5)
 
         enabled_check = ttk.Checkbutton(
             form_card,
@@ -403,14 +400,6 @@ class BackupApp:
             variable=self.enabled_var,
         )
         enabled_check.grid(row=6, column=1, sticky="w", pady=(6, 0))
-
-        note = ttk.Label(
-            form_card,
-            text="备份时会把压缩包上传到“远端目录/任务名/任务名-年-月-日-时间.zip”。",
-            foreground="#555555",
-            wraplength=360,
-        )
-        note.grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         footer = ttk.Label(main_frame, textvariable=self.footer_var)
         footer.pack(fill="x", pady=(8, 0))
@@ -422,13 +411,10 @@ class BackupApp:
         variable: StringVar,
         row: int,
         show: str | None = None,
-        hint: str | None = None,
     ) -> None:
         ttk.Label(parent, text=label_text).grid(row=row, column=0, sticky="w", pady=6, padx=(0, 12))
-        entry = ttk.Entry(parent, textvariable=variable, width=42, show=show)
+        entry = ttk.Entry(parent, textvariable=variable, show=show)
         entry.grid(row=row, column=1, sticky="ew", pady=6)
-        if hint:
-            ttk.Label(parent, text=hint, foreground="#666666").grid(row=row, column=2, sticky="w", padx=(10, 0))
         parent.columnconfigure(1, weight=1)
 
     def _create_source_row(self, parent, row: int) -> None:
