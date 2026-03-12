@@ -322,7 +322,16 @@ class BackupApp:
         self._build_ui()
         self._load_initial_tasks()
         self._refresh_task_tree()
+        self.root.after(100, self._set_initial_pane_ratio)
         self._poll_events()
+
+    def _set_initial_pane_ratio(self) -> None:
+        total_width = self.content_pane.winfo_width()
+        if total_width <= 1:
+            self.root.after(100, self._set_initial_pane_ratio)
+            return
+
+        self.content_pane.sashpos(0, int(total_width * 0.75))
 
     def _build_ui(self) -> None:
         style = ttk.Style()
@@ -347,13 +356,13 @@ class BackupApp:
         )
         subtitle.pack(anchor="w", pady=(4, 10))
 
-        content = ttk.Panedwindow(main_frame, orient="horizontal")
-        content.pack(fill="both", expand=True)
+        self.content_pane = ttk.Panedwindow(main_frame, orient="horizontal")
+        self.content_pane.pack(fill="both", expand=True)
 
-        left_panel = ttk.Frame(content, padding=(0, 0, 12, 0))
-        right_panel = ttk.Frame(content)
-        content.add(left_panel, weight=5)
-        content.add(right_panel, weight=4)
+        left_panel = ttk.Frame(self.content_pane, padding=(0, 0, 12, 0))
+        right_panel = ttk.Frame(self.content_pane)
+        self.content_pane.add(left_panel, weight=3)
+        self.content_pane.add(right_panel, weight=1)
 
         self.task_tree = ttk.Treeview(
             left_panel,
