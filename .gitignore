@@ -1,5 +1,3 @@
 __pycache__/
 *.pyc
-backup_tasks.json
-last_webdav.json
 runtime_cache/

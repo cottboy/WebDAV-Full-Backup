@@ -20,8 +20,8 @@ from urllib.parse import quote, urlparse
 
 
 APP_TITLE = "WebDAV 全量备份工具"
-CONFIG_PATH = Path(__file__).with_name("backup_tasks.json")
-LAST_WEBDAV_PATH = Path(__file__).with_name("last_webdav.json")
+APPDATA_DIR = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "WebDAV-Full-Backup"
+SETTINGS_PATH = APPDATA_DIR / "settings.json"
 RUNTIME_DIR = Path(__file__).with_name("runtime_cache")
 LOG_POLL_INTERVAL_MS = 200
 
@@ -72,53 +72,61 @@ class WebDAVDefaults:
         )
 
 
-def load_tasks() -> list[BackupTask]:
-    if not CONFIG_PATH.exists():
-        return []
+@dataclass
+class AppSettings:
+    tasks: list[BackupTask]
+    webdav_defaults: WebDAVDefaults
+
+    @classmethod
+    def empty(cls) -> "AppSettings":
+        return cls(tasks=[], webdav_defaults=WebDAVDefaults())
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AppSettings":
+        raw_tasks = data.get("tasks", [])
+        raw_defaults = data.get("webdav_defaults", {})
+
+        if not isinstance(raw_tasks, list):
+            raise ValueError("设置文件格式错误，tasks 必须是数组。")
+        if not isinstance(raw_defaults, dict):
+            raise ValueError("设置文件格式错误，webdav_defaults 必须是对象。")
+
+        return cls(
+            tasks=[BackupTask.from_dict(item) for item in raw_tasks if isinstance(item, dict)],
+            webdav_defaults=WebDAVDefaults.from_dict(raw_defaults),
+        )
+
+
+def load_app_settings() -> AppSettings:
+    if not SETTINGS_PATH.exists():
+        return AppSettings.empty()
 
     try:
-        content = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        content = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"配置文件读取失败：{exc}") from exc
-
-    if not isinstance(content, list):
-        raise ValueError("配置文件格式错误，根节点必须是数组。")
-
-    return [BackupTask.from_dict(item) for item in content if isinstance(item, dict)]
-
-
-def save_tasks(tasks: list[BackupTask]) -> None:
-    serializable = [asdict(task) for task in tasks]
-    tmp_path = CONFIG_PATH.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps(serializable, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp_path.replace(CONFIG_PATH)
-
-
-def load_webdav_defaults() -> WebDAVDefaults:
-    if not LAST_WEBDAV_PATH.exists():
-        return WebDAVDefaults()
-
-    try:
-        content = json.loads(LAST_WEBDAV_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"WebDAV 记忆配置读取失败：{exc}") from exc
+        raise ValueError(f"设置文件读取失败：{exc}") from exc
 
     if not isinstance(content, dict):
-        raise ValueError("WebDAV 记忆配置格式错误，根节点必须是对象。")
+        raise ValueError("设置文件格式错误，根节点必须是对象。")
 
-    return WebDAVDefaults.from_dict(content)
+    return AppSettings.from_dict(content)
 
 
-def save_webdav_defaults(defaults: WebDAVDefaults) -> None:
-    tmp_path = LAST_WEBDAV_PATH.with_suffix(".tmp")
+def save_app_settings(settings: AppSettings) -> None:
+    APPDATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = SETTINGS_PATH.with_suffix(".tmp")
     tmp_path.write_text(
-        json.dumps(asdict(defaults), ensure_ascii=False, indent=2),
+        json.dumps(
+            {
+                "tasks": [asdict(task) for task in settings.tasks],
+                "webdav_defaults": asdict(settings.webdav_defaults),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
-    tmp_path.replace(LAST_WEBDAV_PATH)
+    tmp_path.replace(SETTINGS_PATH)
 
 
 def sanitize_file_name(name: str) -> str:
@@ -352,6 +360,7 @@ class BackupApp:
         self.event_queue: queue.Queue[tuple[str, tuple[str, ...]]] = queue.Queue()
         self.editing_task_id: str | None = None
         self.webdav_defaults = WebDAVDefaults()
+        self.app_settings = AppSettings.empty()
 
         self.name_var = StringVar()
         self.source_path_var = StringVar()
@@ -484,16 +493,13 @@ class BackupApp:
 
     def _load_initial_tasks(self) -> None:
         try:
-            self.tasks = load_tasks()
+            self.app_settings = load_app_settings()
         except ValueError as exc:
             messagebox.showerror("配置错误", str(exc))
-            self.tasks = []
+            self.app_settings = AppSettings.empty()
 
-        try:
-            self.webdav_defaults = load_webdav_defaults()
-        except ValueError as exc:
-            messagebox.showerror("配置错误", str(exc))
-            self.webdav_defaults = WebDAVDefaults()
+        self.tasks = self.app_settings.tasks
+        self.webdav_defaults = self.app_settings.webdav_defaults
 
         for task in self.tasks:
             self.status_map[task.task_id] = "待命"
@@ -601,12 +607,6 @@ class BackupApp:
             self.tasks.append(task)
             self.status_map[task.task_id] = "待命"
 
-        try:
-            save_tasks(self.tasks)
-        except OSError as exc:
-            messagebox.showerror("保存失败", f"写入配置文件失败：{exc}")
-            return
-
         self.webdav_defaults = WebDAVDefaults(
             webdav_url=task.webdav_url,
             username=task.username,
@@ -615,9 +615,13 @@ class BackupApp:
         )
 
         try:
-            save_webdav_defaults(self.webdav_defaults)
+            self.app_settings = AppSettings(
+                tasks=self.tasks,
+                webdav_defaults=self.webdav_defaults,
+            )
+            save_app_settings(self.app_settings)
         except OSError as exc:
-            messagebox.showerror("保存失败", f"写入 WebDAV 记忆配置失败：{exc}")
+            messagebox.showerror("保存失败", f"写入设置文件失败：{exc}")
             return
 
         self.editing_task_id = task.task_id
@@ -642,9 +646,13 @@ class BackupApp:
         self.status_map.pop(task.task_id, None)
 
         try:
-            save_tasks(self.tasks)
+            self.app_settings = AppSettings(
+                tasks=self.tasks,
+                webdav_defaults=self.webdav_defaults,
+            )
+            save_app_settings(self.app_settings)
         except OSError as exc:
-            messagebox.showerror("删除失败", f"写入配置文件失败：{exc}")
+            messagebox.showerror("删除失败", f"写入设置文件失败：{exc}")
             return
 
         self._clear_form()
