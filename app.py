@@ -5,10 +5,12 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import ssl
 import tempfile
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -16,7 +18,7 @@ from http.client import HTTPConnection, HTTPSConnection, HTTPResponse
 from pathlib import Path
 from tkinter import BooleanVar, StringVar, Tk, filedialog, messagebox
 from tkinter import ttk
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 
 APP_TITLE = "WebDAV 全量备份工具"
@@ -40,6 +42,7 @@ class BackupTask:
     password: str
     remote_dir: str
     enabled: bool = True
+    keep_latest_only: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "BackupTask":
@@ -52,6 +55,7 @@ class BackupTask:
             password=str(data.get("password") or ""),
             remote_dir=str(data.get("remote_dir") or "").strip(),
             enabled=bool(data.get("enabled", True)),
+            keep_latest_only=bool(data.get("keep_latest_only", False)),
         )
 
 
@@ -346,6 +350,68 @@ class WebDAVClient:
         finally:
             connection.close()
 
+    def list_files(self, remote_dir: str) -> list[tuple[str, str]]:
+        """返回远端目录下的文件列表，元素为 (文件名, 远端路径)。"""
+        normalized = normalize_remote_dir(remote_dir)
+        remote_path = self._build_remote_path(normalized)
+        if not remote_path.endswith("/"):
+            remote_path += "/"
+
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+        ).encode("utf-8")
+        status, payload = self._request(
+            "PROPFIND",
+            remote_path,
+            body=body,
+            headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+        )
+        if status not in {200, 207}:
+            message = payload.decode("utf-8", errors="ignore") or "读取远端目录失败"
+            raise WebDAVError(f"读取远端目录失败（{status}）：{message}")
+
+        try:
+            tree = ET.fromstring(payload)
+        except ET.ParseError as exc:
+            raise WebDAVError(f"远端目录列表解析失败：{exc}") from exc
+
+        files: list[tuple[str, str]] = []
+        for response in tree.iter("{DAV:}response"):
+            href_node = response.find("{DAV:}href")
+            if href_node is None or not href_node.text:
+                continue
+            href = href_node.text.strip()
+            href_path = urlparse(href).path or href
+            if href_path.endswith("/"):
+                continue
+
+            resource_type = response.find("{DAV:}propstat/{DAV:}prop/{DAV:}resourcetype")
+            if resource_type is not None and resource_type.find("{DAV:}collection") is not None:
+                continue
+
+            name = unquote(href_path.rstrip("/").rsplit("/", 1)[-1])
+            if name:
+                files.append((name, href_path))
+        return files
+
+    def delete_file(self, remote_path: str) -> None:
+        status, payload = self._request("DELETE", remote_path)
+        if status not in {200, 202, 204, 404}:
+            message = payload.decode("utf-8", errors="ignore") or "删除失败"
+            raise WebDAVError(f"删除失败（{status}）：{message}")
+
+    def delete_old_archives(self, remote_dir: str, archive_base: str, keep_name: str) -> list[str]:
+        """删除该任务目录下除 keep_name 以外的历史备份，返回被删除的文件名。"""
+        pattern = re.compile(rf"^{re.escape(archive_base)}-\d{{4}}-\d{{2}}-\d{{2}}-\d{{6}}\.zip$")
+        deleted: list[str] = []
+        for name, remote_path in self.list_files(remote_dir):
+            if name == keep_name or not pattern.match(name):
+                continue
+            self.delete_file(remote_path)
+            deleted.append(name)
+        return deleted
+
 
 class BackupApp:
     def __init__(self, root: Tk) -> None:
@@ -369,6 +435,7 @@ class BackupApp:
         self.password_var = StringVar()
         self.remote_dir_var = StringVar()
         self.enabled_var = BooleanVar(value=True)
+        self.keep_latest_only_var = BooleanVar(value=False)
         self.footer_var = StringVar(value="准备就绪")
 
         self._build_ui()
@@ -462,6 +529,13 @@ class BackupApp:
         )
         enabled_check.grid(row=6, column=1, sticky="w", pady=(6, 0))
 
+        keep_latest_check = ttk.Checkbutton(
+            form_card,
+            text="只保留最新一份（本次备份成功后再删除旧版本）",
+            variable=self.keep_latest_only_var,
+        )
+        keep_latest_check.grid(row=7, column=1, sticky="w", pady=(6, 0))
+
         footer = ttk.Label(main_frame, textvariable=self.footer_var)
         footer.pack(fill="x", pady=(8, 0))
 
@@ -544,6 +618,7 @@ class BackupApp:
         self.password_var.set(task.password)
         self.remote_dir_var.set(task.remote_dir)
         self.enabled_var.set(task.enabled)
+        self.keep_latest_only_var.set(task.keep_latest_only)
         self.footer_var.set(f"正在编辑任务：{task.name}")
 
     def _find_task(self, task_id: str) -> BackupTask | None:
@@ -568,6 +643,7 @@ class BackupApp:
         self.source_path_var.set("")
         self._apply_webdav_defaults()
         self.enabled_var.set(True)
+        self.keep_latest_only_var.set(False)
         self.task_tree.selection_remove(self.task_tree.selection())
         self.footer_var.set("已切换到新建任务")
 
@@ -587,6 +663,7 @@ class BackupApp:
             password=self.password_var.get(),
             remote_dir=self.remote_dir_var.get().strip(),
             enabled=self.enabled_var.get(),
+            keep_latest_only=self.keep_latest_only_var.get(),
         )
         validate_task(task)
         task.remote_dir = normalize_remote_dir(task.remote_dir)
@@ -713,7 +790,20 @@ class BackupApp:
                 client = WebDAVClient(task.webdav_url, task.username, task.password)
                 client.upload_file(archive_path, remote_dir, archive_path.name)
 
-            self.event_queue.put(("status", (task.task_id, "成功", f"备份完成：{task.name}")))
+                cleanup_note = ""
+                if task.keep_latest_only:
+                    self.event_queue.put(("progress", (task.task_id, f"{task.name}：正在清理旧版本",)))
+                    try:
+                        deleted = client.delete_old_archives(
+                            remote_dir,
+                            sanitize_file_name(task.name),
+                            archive_path.name,
+                        )
+                        cleanup_note = f"，已删除 {len(deleted)} 个旧版本"
+                    except WebDAVError as exc:
+                        cleanup_note = f"，但旧版本清理失败：{exc}"
+
+            self.event_queue.put(("status", (task.task_id, "成功", f"备份完成：{task.name}{cleanup_note}")))
         except Exception as exc:
             self.event_queue.put(("status", (task.task_id, "失败", f"备份失败：{task.name}，{exc}")))
         finally:
